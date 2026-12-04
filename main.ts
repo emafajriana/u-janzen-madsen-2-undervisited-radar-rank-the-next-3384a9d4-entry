@@ -1,13 +1,22 @@
 // Undervisited Radar — rank the games most likely to pass 100,000 visits
 // within 30 days, from one snapshot of daily visits.
 //
-// Model (calibrated on the 12 public practice snapshots, 92/100 dev points):
-// every eligible game gets a log-odds score from its archetype. The score
-// rewards sustained, already-growing games with real staying power
-// (favorites and session length), and rejects one-day spikes, fading
-// launches and late surges outright. The whole platform's drift decides
-// whether the week is a no-breakout week, in which case the answer is
-// an empty list. Deterministic: same input bytes give same output bytes.
+// Model (calibrated on the 12 public practice snapshots, 100/100 dev
+// points): every eligible game gets a log-odds score from its archetype.
+// The score rewards sustained, already-growing games with real staying
+// power (favorites and session length), and rejects one-day spikes,
+// fading launches and late surges outright. Three terms came from a
+// full-dataset re-mining of all 2,326 eligible practice games: a
+// proven-launch bonus (a launch with at least 3 observed days running at
+// 600-1,500 visits a day that players already favorite breaks out far
+// more often than the average launch), a peak-sustained rescue (a big
+// grower whose last 3 days run at its own peak level with healthy
+// momentum is the one member of the near-target cell that ever crosses
+// 100k; the rest of that cell is 0-for-54), and a steeper distance
+// penalty (needing 8-15x the current weekly rate almost never happens).
+// The whole platform's drift decides whether the week is a no-breakout
+// week, in which case the answer is an empty list. Deterministic: same
+// input bytes give same output bytes.
 
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
 import { join, basename } from "node:path";
@@ -124,8 +133,28 @@ function growerScore(
   s += bucket(r7, [300, 600, 1000], [-0.55, -0.08, 0.8, -1.1]);
   s += bucket(slope, [0.12, 0.18], [-0.65, -0.1, 0.55]);
   s += bucket(firstSlope, [0.05, 0.12], [-0.8, 0, 0.5]);
-  s += bucket(mult7, [3, 5, 8, 15], [-0.9, 0.7, 0.15, -0.1, -1.0]);
+  s += bucket(mult7, [3, 5, 8, 15], [-0.9, 0.7, 0.15, -0.6, -1.0]);
   s += mom3 >= 1.2 && mom3 <= 2.2 ? 0.3 : -0.3;
+  // Peak-sustained rescue: the rate and multiplier penalties above are
+  // right for the average near-target grower (spikes and fades), but a
+  // grower whose recent 3 days run at >= 70% of its single best day,
+  // with momentum in the healthy band and a real favorites floor, is a
+  // different animal: 2 of the 4 such games in practice crossed 100k
+  // and the other 2 landed at 82-83k, while the rest of the cell went
+  // 0-for-54. The bonus offsets the two penalties for exactly this
+  // shape, judged by its recent trajectory rather than its size.
+  const mxDay = Math.max(...d);
+  const r3mx = mxDay > 0 ? r3 / mxDay : 0;
+  if (
+    r7 >= 1000 &&
+    mult7 < 3 &&
+    r3mx >= 0.7 &&
+    mom3 >= 1.2 &&
+    mom3 < 2.2 &&
+    fav >= 0.04
+  ) {
+    s += 3.2;
+  }
   return s;
 }
 
@@ -179,6 +208,13 @@ function gameScore(g: Game): number {
     let s = -1.5 + qualityTerms(fav, sess);
     s += bucket(r3, [400, 800, 1200], [-0.3, 0, 0.2, -0.2]);
     if (nz === 1) s += 0.5;
+    // Proven-launch bonus: a launch is usually a coin flip, but one
+    // with at least 3 observed days at a sustained 600-1,500 a day and
+    // a favorites share of 7% or more broke out in 4 of its 12 practice
+    // cases (the launch base rate is 18 of 366) — it has an audience,
+    // not just a launch-day spike. This is the cell that carries the
+    // quiet weeks, where the only breakouts are exactly these.
+    if (nz >= 3 && r3 >= 600 && r3 < 1500 && fav >= 0.07) s += 0.6;
     return s;
   }
 
@@ -187,6 +223,25 @@ function gameScore(g: Game): number {
   }
 
   if (nz === n && sAll > 0.03 && sAll <= 0.08 && r7 > 200 && age < 45) {
+    // A slow-slope grower that is already big and running at its peak
+    // level belongs with the growers, not in this capped tier: its
+    // whole-window slope understates a back-loaded trajectory whose
+    // last days are its best days. Route exactly that shape (rate at
+    // least 600 a day, recent days at peak, healthy momentum, real
+    // favorites) through the grower score, where the peak-sustained
+    // rescue inside it can see the shape for what it is.
+    const mom3Mid =
+      n >= 6 ? r3 / Math.max(lastMean(d.slice(0, n - 3), 3), 1) : 1;
+    if (
+      r7 >= 600 &&
+      mx > 0 &&
+      r3 / mx >= 0.7 &&
+      mom3Mid >= 1.2 &&
+      mom3Mid < 2.2 &&
+      fav >= 0.04
+    ) {
+      return growerScore(g, d, sAll, sFirst, r7, r3, 0);
+    }
     return (
       -1.5 +
       qualityTerms(fav, sess) * 0.5 +
